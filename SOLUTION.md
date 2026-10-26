@@ -1,7 +1,7 @@
 # Compte-rendu – TD Bitcoind 101
 
 TD : [Elli610/Blockchain-101 – workshops/infrastructure/bitcoind-101](https://github.com/Elli610/Blockchain-101/tree/main/workshops/infrastructure/bitcoind-101)
-Date : 1er octobre 2026
+Réalisé du 1er au 26 octobre 2026, sur le **mainnet**.
 
 ## Environnement
 
@@ -9,18 +9,22 @@ Date : 1er octobre 2026
 |---|---|
 | VM | TP-MESIFI590426-01 – `vps-2aa1bf77.vps.ovh.net` (OVH) |
 | OS | Debian GNU/Linux 13 (trixie), x86_64 |
-| Ressources | 8 vCPU, 22 Go de RAM, 197 Go de disque, pas de swap |
+| CPU / RAM | 8 vCPU, 22 Go de RAM, pas de swap |
+| Disque `sda` | 200 Go, système (`/`) – disque **rapide** (latence de lecture ~0,5 ms) |
+| Disque `sdb` | 1000 Gio, livré vierge, monté sur `/data/bitcoin` – disque réseau **lent** (latence ~13,6 ms) |
 | Utilisateur | `adm-mesifi` (sudo), connexion SSH par clé (`ssh-copy-id`) |
-| Logiciels | Bitcoin Core 31.1, Fulcrum 2.1.2, Tor 0.4.9.13 |
+| Logiciels | Bitcoin Core 31.1, electrs 0.12.0, nginx 1.26.3, Tor 0.4.9.14 |
 
-### Choix du réseau : testnet4
+## Historique
 
-Le TD demande au moins 1 To de disque. La VM n'a que 197 Go, alors que la blockchain mainnet complète dépasse 700 Go. Deux options :
-
-- mainnet en mode `prune` : le nœud supprime les vieux blocs, mais c'est incompatible avec `txindex=1` et Fulcrum ne fonctionne pas sur un nœud élagué, donc la partie 2 devient impossible ;
-- un réseau de test.
-
-J'ai choisi **testnet4** : la chaîne tient en quelques Go, se synchronise en quelques heures, et toutes les étapes du TD restent faisables.
+| Date | Étape |
+|---|---|
+| 1er oct. | Installation et TD complet sur **testnet4** (bitcoind + Tor + Fulcrum). L'espace disque avait été mesuré avec `df -h`, qui ne montre que les systèmes de fichiers montés : on ne voyait que les 197 Go de `sda`, trop peu pour le mainnet. |
+| 14 oct. | `lsblk` révèle un second disque de 1 To (`sdb`), vierge et non monté, présent depuis la création de la VM. Formatage, montage et passage au **mainnet**. |
+| 16 oct. | Synchronisation de bitcoind terminée. Démarrage de Fulcrum. |
+| 18 oct. | Fulcrum s'arrête au bloc 884 000 : `No space left on device`. Son index (168 Go à 91 %) ne tient pas sur `sda`. |
+| 20 oct. | Fulcrum est remplacé par **electrs**, l'autre serveur Electrum cité par le TD : il est installé, avec nginx devant lui pour le SSL. |
+| 21 oct. | Index electrs terminé (58 Go). Tous les tests passent. |
 
 ---
 
@@ -50,7 +54,7 @@ gpg --verify SHA256SUMS.asc SHA256SUMS
 # 11 signatures "Good signature" de builders
 ```
 
-Extraction et installation :
+`SHA256SUMS` prouve que l'archive correspond à la liste officielle. `SHA256SUMS.asc` prouve que cette liste a été signée par 11 développeurs indépendants qui ont recompilé Bitcoin Core et obtenu les mêmes binaires (builds reproductibles Guix).
 
 ```bash
 tar xzf bitcoin-31.1-x86_64-linux-gnu.tar.gz
@@ -59,22 +63,24 @@ bitcoind --version
 # Bitcoin Core daemon version v31.1.0
 ```
 
-### 2. Premier démarrage
+### 2. Stockage
+
+Le mainnet occupe près de 900 Go : blocs 827 Go, `txindex` 71 Go, `chainstate` 14 Go. Les données vont donc sur le disque de 1 To :
 
 ```bash
-bitcoind -daemon
-# Bitcoin Core starting
-ls ~/.bitcoin
-tail -f ~/.bitcoin/testnet4/debug.log
-bitcoin-cli getblockchaininfo
-bitcoin-cli getconnectioncount
+sudo mkfs.ext4 -m 0 -L bitcoin /dev/sdb      # -m 0 : pas de 5 % réservés à root (≈ 50 Go de plus)
+sudo mkdir -p /data/bitcoin
+echo "UUID=<uuid> /data/bitcoin ext4 defaults,nofail,discard 0 2" | sudo tee -a /etc/fstab
+sudo mount /data/bitcoin
+sudo chown adm-mesifi:adm-mesifi /data/bitcoin
+ln -s /data/bitcoin ~/.bitcoin
 ```
 
-En testnet4, les données sont dans le sous-dossier `~/.bitcoin/testnet4/` (`blocks`, `chainstate`, `indexes`, `debug.log`…). Le `debug.log` montre la résolution des DNS seeds testnet4 puis les premières connexions aux pairs. `getblockchaininfo` renvoie `"chain": "testnet4"`, et l'en-tête de chaîne annonce environ 154 670 blocs.
+Avec le lien symbolique `~/.bitcoin → /data/bitcoin`, l'unit systemd du TD (`-datadir=/home/<user>/.bitcoin`) fonctionne sans modification. `nofail` permet à la VM de démarrer même si le disque est absent.
 
 ### 3. Configuration (`~/.bitcoin/bitcoin.conf`)
 
-Génération des identifiants RPC avec le script officiel :
+Identifiants RPC générés avec le script officiel :
 
 ```bash
 cd ~/downloads
@@ -83,16 +89,15 @@ chmod +x rpcauth.py
 ./rpcauth.py tduser <mot-de-passe>
 ```
 
-Le mot de passe a été généré aléatoirement (`openssl rand -hex 24`) et rangé dans `~/.bitcoin/rpc.pass` (chmod 600). La ligne `rpcauth=` produite a été copiée dans `bitcoin.conf`.
+Le mot de passe a été généré aléatoirement (`openssl rand -hex 24`) et rangé dans `~/.bitcoin/rpc.pass` (chmod 600). `rpcauth` ne stocke que `sel$HMAC-SHA256(sel, mot de passe)` : bitcoind ne connaît jamais le mot de passe en clair.
 
 Fichier final :
 
 ```ini
-# testnet4 (mainnet trop gros pour le disque) : config du TD dans la section [testnet4]
-testnet4=1
-[testnet4]
 # Enable server mode
 server=1
+# Enable REST API (required by electrs to fetch blocks)
+rest=1
 # Enable transaction indexing (useful for Electrum server)
 txindex=1
 # Run in the background
@@ -121,23 +126,11 @@ onlynet=ipv6
 onlynet=onion
 ```
 
-Le contenu est celui du TD. La section `[testnet4]` est obligatoire : quand le nœud tourne sur un autre réseau que le mainnet, Bitcoin Core ignore `rpcport`, `rpcbind` et `bind` s'ils sont placés hors de la section de ce réseau.
-
-Redémarrage, puis vérification de l'authentification RPC avec `tduser` :
-
-```bash
-bitcoin-cli stop
-bitcoind
-curl --user tduser:<mot-de-passe> --data-binary '{"jsonrpc":"1.0","id":"t","method":"getblockcount","params":[]}' \
-     -H 'content-type: text/plain;' http://127.0.0.1:8332/
-# {"result":51865,"error":null,"id":"t"}
-```
-
-Ports en écoute : RPC `0.0.0.0:8332`, ZMQ `0.0.0.0:28332-28334`, P2P `127.0.0.1:48333`.
+C'est la configuration du TD, avec une seule ligne en plus : `rest=1`, exigée par electrs (voir partie 2). Remarque : `192.0.0.0/16` désigne les adresses `192.0.x.x`, qui sont publiques ; le TD voulait sans doute le réseau privé `192.168.0.0/16`.
 
 ### 4. Démarrage automatique (systemd)
 
-J'ai repris le fichier `/etc/systemd/system/bitcoind.service` du TD en remplaçant `<YOURUSERNAME>` par `adm-mesifi`, et j'ai ajouté **une ligne** à `ExecStart` :
+`/etc/systemd/system/bitcoind.service` est l'unit du TD (`<YOURUSERNAME>` = `adm-mesifi`), avec **une ligne** ajoutée à `ExecStart` :
 
 ```ini
 ExecStart=/usr/local/bin/bitcoind -daemon \
@@ -147,24 +140,22 @@ ExecStart=/usr/local/bin/bitcoind -daemon \
                             -startupnotify="systemd-notify --ready"
 ```
 
-Le reste du fichier est identique au TD : `Type=notify`, `NotifyAccess=all`, `PIDFile`, `Restart=on-failure`, les répertoires et le durcissement (`ProtectSystem`, `PrivateDevices`, `MemoryDenyWriteExecute`…).
-
-Pourquoi cette ligne : avec l'unit du TD telle quelle, bitcoind démarre, mais le service reste en `activating` pour toujours. Avec `Type=notify`, systemd attend un message « READY » que bitcoind lancé en `-daemon` n'envoie pas, et `TimeoutStartSec=infinity` fait attendre systemd indéfiniment. Résultat : `sudo systemctl start bitcoind` ne rend jamais la main, et au boot `multi-user.target` n'est jamais atteint. L'option `-startupnotify` fait exécuter `systemd-notify --ready` à bitcoind une fois son initialisation terminée. C'est ce que fait l'unit officielle fournie avec Bitcoin Core (`contrib/init/bitcoind.service`).
+Sans cette ligne, le service reste bloqué en `activating`. Avec `Type=notify`, systemd attend un message `READY=1`, que bitcoind lancé en `-daemon` n'envoie pas. Comme `TimeoutStartSec=infinity`, `sudo systemctl start bitcoind` ne rend jamais la main, et le boot n'atteint jamais `multi-user.target`. `-startupnotify` fait exécuter `systemd-notify --ready` à bitcoind une fois son initialisation terminée. C'est aussi ce que fait l'unit officielle `contrib/init/bitcoind.service` de Bitcoin Core.
 
 ```bash
 sudo systemctl enable bitcoind
-sudo systemctl start bitcoind     # rend la main en ~2 s
-systemctl is-active bitcoind      # active
+sudo systemctl start bitcoind     # rend la main en ~1 s
 ```
 
 ### 5. Intégration Tor
 
 ```bash
 sudo apt install tor
-sudo nano /etc/tor/torrc
+sudo nano /etc/tor/torrc          # ajout ci-dessous
+sudo systemctl restart tor
+sudo usermod -a -G debian-tor adm-mesifi
+sudo reboot
 ```
-
-Ajouté à `/etc/tor/torrc` :
 
 ```
 ControlPort 9051
@@ -172,22 +163,9 @@ CookieAuthentication 1
 CookieAuthFileGroupReadable 1
 ```
 
-```bash
-sudo systemctl restart tor
-sudo usermod -a -G debian-tor adm-mesifi
-```
+bitcoind utilise le `ControlPort` pour demander à Tor de créer son service onion. Il doit pour cela lire le cookie de Tor, d'où l'ajout au groupe `debian-tor`. Ce groupe n'est pris en compte qu'après le reboot : avant, le log affichait `Authentication cookie ... could not be opened`.
 
-Le bloc Tor de `bitcoin.conf` (`proxy`, `listen`, `bind`, `onlynet`) est montré plus haut.
-
-Avant le reboot, `debug.log` affichait `tor: Authentication cookie /run/tor/control.authcookie could not be opened`. L'ajout au groupe `debian-tor` n'était pas encore pris en compte, c'est pour ça que le TD demande un reboot.
-
-```bash
-sudo reboot
-bitcoin-cli getconnectioncount   # 5
-bitcoin-cli getnetworkinfo
-```
-
-Résultat de `getnetworkinfo` :
+Résultat sur le mainnet (`bitcoin-cli getnetworkinfo`) :
 
 | Réseau | reachable | proxy |
 |---|---|---|
@@ -195,127 +173,234 @@ Résultat de `getnetworkinfo` :
 | ipv6 | true | 127.0.0.1:9050 |
 | onion | true | 127.0.0.1:9050 |
 
-Adresse onion du nœud : `fjiuq56iftp7rp7yappabiavcsmuux5kpv4uh3glbyug5kqgri5v56qd.onion:48333`
+- Adresse onion : `nm4tp7jcfiyu2bzydi243gsfjcklneu5mrl6tawd24uphil7jk2kvqad.onion:8333`
+- 15 pairs : 7 onion, 5 « not publicly routable », 2 IPv4, 1 IPv6. Les 5 « not publicly routable » sont des connexions entrantes via Tor : avec `bind=127.0.0.1`, Tor les fait arriver depuis 127.0.0.1.
+- Le nœud n'est joignable qu'en onion. Le conseil final du TD (ouvrir le port 8333 et vérifier sur bitnodes.io) est incompatible avec `bind=127.0.0.1`.
 
-Le nœud avait déjà des pairs, donc l'étape `addnode` (ajout manuel d'un nœud depuis bitnodes.io) n'a pas été nécessaire.
+### 6. Synchronisation initiale (IBD)
+
+Elle a duré du 14 octobre 8 h 21 au 16 octobre 18 h 41, soit **~58 h**.
+
+Trois accélérations ont été appliquées pendant la synchro, puis annulées automatiquement à la fin. La configuration finale est celle montrée plus haut.
+
+| Mesure temporaire | Effet |
+|---|---|
+| `proxy=` commenté | Téléchargement direct au lieu de passer par Tor (2,3 Mio/s via Tor contre 9 à 16 Mio/s en direct). |
+| `dbcache=12000` | 12 Go de RAM pour le cache de l'UTXO set, au lieu de 450 Mo par défaut. |
+| `chainstate` sur `sda` | Voir le diagnostic ci-dessous. |
+
+Un service transitoire `systemd-run --unit=restore-after-ibd` vérifiait toutes les 5 minutes `initialblockdownload`. Dès qu'il est passé à `false`, il a remis `proxy=`, retiré `dbcache`, redémarré bitcoind et lancé le serveur Electrum.
+
+**Diagnostic de lenteur.** Vers le bloc 866 000, la synchro est tombée à 20 blocs par minute, avec 0 Kio/s téléchargés. `iostat -dx` montrait :
+
+| Disque | Lectures/s | Latence par lecture | Occupation |
+|---|---|---|---|
+| `sda` | 1 | 0,5 ms | 0 % |
+| `sdb` | 115 | **13,6 ms** | **84 %** |
+
+Pour valider chaque entrée de transaction, bitcoind cherche la pièce dépensée dans le `chainstate` (l'UTXO set, une base LevelDB). Chaque lecture absente du cache coûtait 13,6 ms sur `sdb`. Le `chainstate` (14 Go) a été déplacé sur `sda`, avec un lien symbolique à sa place : on est passé de **20 à 410 blocs par minute**. Les blocs, eux, sont écrits à la suite et rarement relus, donc ils restent sur le disque lent. Après la synchro, le `chainstate` a été remis sur `sdb` pour libérer `sda`.
+
+### 7. Masse monétaire (`gettxoutsetinfo`)
+
+```bash
+bitcoin-cli -rpcclienttimeout=0 gettxoutsetinfo   # 146 s
+```
+
+```json
+{
+  "height": 973228,
+  "bestblock": "000000000000000000009369dd1a33869d3f427c5d02e828e706cb96e3589eee",
+  "txouts": 164511134,
+  "transactions": 113608574,
+  "hash_serialized_3": "891fbf62ebc651433dd9cbe04e52424bbd7197f7a1c90a727493645562d9809e",
+  "disk_size": 11296634076,
+  "total_amount": 20103610.49295720
+}
+```
+
+Vérification de la masse monétaire. La récompense de bloc est divisée par deux tous les 210 000 blocs. On compte à partir du bloc 1, parce que les 50 BTC du bloc genesis ne sont pas dépensables.
+
+| Blocs | Récompense | Total |
+|---|---|---|
+| 1 – 209 999 | 50 | 10 499 950 |
+| 210 000 – 419 999 | 25 | 5 250 000 |
+| 420 000 – 629 999 | 12,5 | 2 625 000 |
+| 630 000 – 839 999 | 6,25 | 1 312 500 |
+| 840 000 – 973 228 | 3,125 | 416 340,625 |
+| **Maximum théorique** | | **20 103 790,625 BTC** |
+
+Le set UTXO contient **20 103 610,49 BTC**. Les **180,13 BTC** d'écart sont des pièces qui ne sont plus dans le set UTXO :
+- 100 BTC perdus par les deux coinbases dupliquées des blocs 91 842 et 91 880 (la cause de BIP30) ;
+- des sorties `OP_RETURN`, brûlées par construction ;
+- des récompenses que certains mineurs n'ont pas réclamées en entier.
+
+On vérifie ainsi soi-même que la masse monétaire respecte le calendrier d'émission, sans faire confiance à personne.
+
+Les autres champs :
+- `txouts` : 164,5 millions de pièces non dépensées ;
+- `transactions` : 113,6 millions de transactions qui ont encore au moins une sortie non dépensée ;
+- `hash_serialized_3` : empreinte de tout le set UTXO, qui permet de comparer deux nœuds.
 
 ---
 
-## Partie 2 – Serveur Electrum (Fulcrum)
+## Partie 2 – Serveur Electrum
 
-### 1. Téléchargement et installation
+### 1. Fulcrum (implémentation du TD) : impossible sur ce stockage
+
+Fulcrum 2.1.2 a été installé selon le TD : hash vérifié et signature de Calin Culianu, certificat SSL, `fulcrum.conf`, service systemd, bannière. Deux points ne collaient pas :
+- `fast-sync` a été supprimé en Fulcrum 2.x, et le service refuse de démarrer avec cette ligne. Je l'ai remplacé par `db_mem = 5000`.
+- Le TD utilise le chemin `/data/fulcrum/fulcrum.conf`, qui n'existe pas.
+
+Sur testnet4, tout a fonctionné, y compris une connexion SSL depuis une machine externe.
+
+Sur le mainnet, Fulcrum s'est arrêté au bloc 884 000 :
+
+```
+Flush of all column families returned: IO error: No space left on device
+The database is now likely in an inconsistent state. To recover, you will need to delete the datadir and do a full resynch.
+```
+
+Estimation de la taille finale de l'index : il grossit à peu près comme le nombre de transactions.
+
+| Bloc | Transactions cumulées (`getchaintxstats`) |
+|---|---|
+| 884 000 (index à 168 Go) | 1 155 437 509 |
+| 972 341 (pointe) | 1 464 364 244 |
+
+On obtient 168 × 1,27 ≈ **213 Go**. Or `sda`, seul disque rapide, fait 197 Go au total, et `sdb` n'a plus qu'environ 60 Go libres une fois la chaîne en place. Fulcrum ne peut donc tenir nulle part.
+
+### 2. electrs
+
+Le TD cite trois implémentations : ElectrumX, electrs et Fulcrum. **electrs** ne stocke que des pointeurs compacts (« ce script apparaît dans tel bloc ») et relit les transactions dans bitcoind à la demande. Son index final fait **58 Go**, contre ~213 Go pour Fulcrum. En contrepartie, chaque requête sollicite davantage bitcoind.
+
+electrs ne publie pas de binaires. Je l'ai compilé depuis le tag v0.12.0, en suivant `doc/install.md` (méthode Debian 13 avec la RocksDB du système) :
 
 ```bash
-cd ~/downloads
-wget https://github.com/cculianu/Fulcrum/releases/download/v2.1.2/Fulcrum-2.1.2-x86_64-linux.tar.gz
-wget https://github.com/cculianu/Fulcrum/releases/download/v2.1.2/Fulcrum-2.1.2-shasums.txt
-wget https://github.com/cculianu/Fulcrum/releases/download/v2.1.2/Fulcrum-2.1.2-shasums.txt.asc
-gpg --verify Fulcrum-2.1.2-shasums.txt.asc Fulcrum-2.1.2-shasums.txt
-# Good signature from "Calin Culianu (NilacTheGrim) <calin.culianu@gmail.com>"
-sha256sum --ignore-missing --check Fulcrum-2.1.2-shasums.txt
-# Fulcrum-2.1.2-x86_64-linux.tar.gz: OK
-
-cd ~
-mkdir fulcrum
-mkdir fulcrum_db
-cd ~/downloads
-tar xvf Fulcrum-*.tar.gz
-mv Fulcrum-*-x86_64-linux/* /home/adm-mesifi/fulcrum
+sudo apt install build-essential libclang-dev git cargo librocksdb-dev   # rustc 1.85.1, librocksdb 9.10
+git clone --depth 1 --branch v0.12.0 https://github.com/romanz/electrs ~/electrs
+cd ~/electrs
+# Le tag est signé en SSH : clés de signature publiées sur le compte GitHub de l'auteur
+curl -s https://api.github.com/users/romanz/ssh_signing_keys   # → ~/electrs-allowed-signers
+git -c gpg.ssh.allowedSignersFile=$HOME/electrs-allowed-signers verify-tag v0.12.0
+# Good "git" signature for me@romanzey.de with ED25519 key SHA256:GifMn7F2swVKyn6MewbQHrYCs4i/bPK7gnwxhuPz/YA
+ROCKSDB_INCLUDE_DIR=/usr/include ROCKSDB_LIB_DIR=/usr/lib cargo build --locked --release   # 1 min 13
 ```
 
-### 2. Certificat SSL
+electrs v0.12 lit les blocs via l'**API REST** de bitcoind, d'où `rest=1` dans `bitcoin.conf`. Il n'a pas besoin de `txindex`, mais la ligne du TD est conservée.
 
-```bash
-cd ~/fulcrum
-openssl req -newkey rsa:2048 -new -nodes -x509 -days 3650 -keyout key.pem -out cert.pem
-```
+`~/.electrs/config.toml` (chmod 600) :
 
-J'ai laissé toutes les questions vides. Le certificat auto-signé obtenu a pour sujet `C=AU, ST=Some-State, O=Internet Widgits Pty Ltd` et expire en septembre 2036.
-
-### 3. Configuration (`~/fulcrum/fulcrum.conf`)
-
-```bash
-mv fulcrum-example-config.conf fulcrum.conf
-nano fulcrum.conf
-```
-
-J'ai modifié les valeurs directement à leur emplacement dans le fichier d'exemple. Lignes actives :
-
-```ini
-datadir = /home/adm-mesifi/fulcrum_db
-bitcoind = 127.0.0.1:8332
-rpcuser = tduser
-rpcpassword = <mot-de-passe>
-ssl = 0.0.0.0:50002
-cert = /home/adm-mesifi/fulcrum/cert.pem
-key = /home/adm-mesifi/fulcrum/key.pem
-peering = false
-db_mem = 5000
-banner = /data/fulcrum/banner.txt
-```
-
-`bitcoind = 127.0.0.1:8332` est la valeur par défaut du fichier d'exemple. Elle correspond au `rpcport=8332` du TD.
-
-**`fast-sync = 5000` est impossible avec Fulcrum 2.x.** Avec cette ligne, le service refuse de démarrer :
-
-> The conf file option `fast-sync` has been removed from Fulcrum since it is incompatible with the improved database consistency guarantees of Fulcrum. If you wish to leverage system memory to maximize initial sync speed, then please set the `db_mem` conf file option […]
-
-Je l'ai donc remplacée par `db_mem = 5000`, qui donne 5000 MiB de mémoire à la base de données, soit l'équivalent des 5 Go du TD. Le log confirme `DB memory: 5000.00 MiB`.
-
-### 4. Service systemd
-
-`/etc/systemd/system/fulcrum.service`, identique au TD :
-
-```ini
-[Unit]
-Description=Fulcrum
-After=network.target
-
-[Service]
-ExecStart=/home/adm-mesifi/fulcrum/Fulcrum /home/adm-mesifi/fulcrum/fulcrum.conf
-User=adm-mesifi
-LimitNOFILE=8192
-TimeoutStopSec=30min
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl enable fulcrum.service
-sudo systemctl start fulcrum.service
-sudo systemctl status fulcrum.service
-journalctl -fu fulcrum.service
-```
-
-Extrait du log au démarrage :
-
-```
-Fulcrum 2.1.2 (Release 6c9f074f) - starting up ...
-Max open files: 8192
-DB memory: 5000.00 MiB
-Coin: BTC
-Chain: test4
-BitcoinDMgr: starting 3 bitcoin RPC clients ...
-BitcoinDMgr: started ok
-```
-
-### 5. Bannière
-
-`/data/fulcrum/banner.txt`, créé avec `sudo` comme dans le TD :
-
-```text
+```toml
+network = "bitcoin"
+db_dir = "/home/adm-mesifi/electrs_db"
+daemon_rpc_addr = "127.0.0.1:8332"
+auth = "tduser:<mot-de-passe>"
+# Plain TCP on localhost only: nginx terminates SSL on 0.0.0.0:50002
+electrum_rpc_addr = "127.0.0.1:50001"
+log_filters = "INFO"
+server_banner = '''
     ____      __
    / __/_  __/ /___________  ______ ___
   / /_/ / / / / ___/ ___/ / / / __ `__ \
  / __/ /_/ / / /__/ /  / /_/ / / / / / /
 /_/  \__,_/_/\___/_/   \__,_/_/ /_/ /_/
 
-server version: $SERVER_VERSION
-bitcoind version: $DAEMON_VERSION
+server version: electrs 0.12.0
+bitcoind version: 31.1.0'''
 ```
 
-Le TD dit d'ajouter la ligne `banner = …` dans `/data/fulcrum/fulcrum.conf`, mais ce fichier n'existe pas : le service lit `~/fulcrum/fulcrum.conf`. J'ai donc ajouté la ligne à la fin de ce fichier, puis lancé `sudo systemctl restart fulcrum.service`.
+La bannière est celle du TD. electrs ne remplace pas `$SERVER_VERSION` ni `$DAEMON_VERSION`, donc les versions sont écrites en dur.
+
+`/etc/systemd/system/electrs.service`, sur le modèle de l'unit Fulcrum du TD :
+
+```ini
+[Unit]
+Description=Electrs
+After=bitcoind.service
+
+[Service]
+ExecStart=/home/adm-mesifi/electrs/target/release/electrs --skip-default-conf-files --conf /home/adm-mesifi/.electrs/config.toml
+User=adm-mesifi
+LimitNOFILE=8192
+TimeoutStopSec=30min
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 3. SSL avec nginx
+
+electrs ne parle qu'en TCP clair. La doc d'electrs (`doc/config.md`, « SSL connection ») recommande de terminer le TLS avec nginx. J'utilise le certificat auto-signé généré selon le TD (`openssl req -newkey rsa:2048 -new -nodes -x509 -days 3650 ...`) :
+
+```bash
+sudo apt install nginx libnginx-mod-stream
+sudo rm /etc/nginx/sites-enabled/default      # ferme le port 80, inutile ici
+```
+
+Ajouté à la fin de `/etc/nginx/nginx.conf` :
+
+```nginx
+stream {
+        upstream electrs {
+                server 127.0.0.1:50001;
+        }
+
+        server {
+                listen 50002 ssl;
+                proxy_pass electrs;
+
+                ssl_certificate /home/adm-mesifi/fulcrum/cert.pem;
+                ssl_certificate_key /home/adm-mesifi/fulcrum/key.pem;
+                ssl_session_cache shared:SSL:1m;
+                ssl_session_timeout 4h;
+                ssl_protocols TLSv1.2 TLSv1.3;
+                ssl_prefer_server_ciphers on;
+        }
+}
+```
+
+```
+Wallet ──SSL:50002──▶ nginx ──TCP 127.0.0.1:50001──▶ electrs ──RPC + REST 127.0.0.1:8332──▶ bitcoind
+```
+
+### 4. Indexation
+
+Elle a duré du 20 octobre 16 h 42 au 21 octobre 6 h 39, soit **~14 h**. Le débit était de 10 à 23 Mo/s, limité par la lecture des blocs sur `sdb`. L'index final fait 58 Go sur `sda`. electrs répond dès son démarrage, mais ses réponses ne sont complètes qu'une fois l'indexation terminée.
+
+### 5. Tests depuis une machine externe (protocole Electrum en JSON-RPC sur SSL)
+
+```bash
+( printf '%s\n' \
+  '{"jsonrpc":"2.0","id":0,"method":"server.version","params":["test","1.4"]}' \
+  '{"jsonrpc":"2.0","id":1,"method":"server.banner","params":[]}' \
+  '{"jsonrpc":"2.0","id":2,"method":"blockchain.headers.subscribe","params":[]}' \
+  '{"jsonrpc":"2.0","id":3,"method":"blockchain.scripthash.get_history","params":["<scripthash>"]}' \
+  '{"jsonrpc":"2.0","id":4,"method":"blockchain.scripthash.get_balance","params":["<scripthash>"]}' \
+  '{"jsonrpc":"2.0","id":5,"method":"blockchain.transaction.get","params":["<txid>"]}'; sleep 15 ) \
+| openssl s_client -quiet -no_ign_eof -connect vps-2aa1bf77.vps.ovh.net:50002
+```
+
+Le `scripthash` est le SHA-256 du script de sortie, octets inversés. Pour le test, j'ai pris la première sortie de la 11e transaction du dernier bloc : txid `9316ec71…2689`, scripthash `7aa23825…85f1`.
+
+| Requête | Réponse |
+|---|---|
+| Handshake TLS | TLSv1.3, certificat `O=Internet Widgits Pty Ltd` |
+| `server.version` | `["electrs/0.12.0", "1.4"]` |
+| `server.banner` | la bannière du TD |
+| `blockchain.headers.subscribe` | `height: 973167`, identique à bitcoind |
+| `blockchain.scripthash.get_history` | liste des transactions de l'adresse, avec leur hauteur |
+| `blockchain.scripthash.get_balance` | `{"confirmed": 1076002, "unconfirmed": 0}` |
+| `blockchain.transaction.get` | transaction brute en hexadécimal |
+
+Piège rencontré : un premier test de `get_balance` sur l'adresse du bloc genesis (`1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa`) a bloqué electrs. Cette adresse a reçu des dizaines de milliers de transactions, electrs traite les requêtes une par une, et chacune de ces transactions devait être relue sur le disque lent. Il a fallu redémarrer electrs.
+
+### 6. Connexion d'un wallet
+
+- **Electrum** : `electrum --oneserver --server vps-2aa1bf77.vps.ovh.net:50002:s`
+- **Sparrow** : Preferences → Server → Private Electrum, hôte `vps-2aa1bf77.vps.ovh.net`, port 50002, SSL activé.
+
+Le certificat étant auto-signé, il faut l'accepter à la première connexion.
 
 ---
 
@@ -323,109 +408,35 @@ Le TD dit d'ajouter la ligne `banner = …` dans `/data/fulcrum/fulcrum.conf`, m
 
 | Point | TD | Réalisé | Raison |
 |---|---|---|---|
-| Réseau | mainnet | testnet4, config du TD sous `[testnet4]` | 197 Go de disque pour plus de 700 Go de chaîne mainnet |
-| Unit bitcoind | `-daemon` + `Type=notify` | + `-startupnotify="systemd-notify --ready"` | Sans cette ligne, le service reste bloqué en `activating` |
-| Mémoire Fulcrum | `fast-sync = 5000` | `db_mem = 5000` | Option supprimée en Fulcrum 2.x, refusée au démarrage |
-| Chemin de la bannière | `/data/fulcrum/fulcrum.conf` | `~/fulcrum/fulcrum.conf` | Le fichier `/data/fulcrum/fulcrum.conf` n'existe pas |
+| Stockage | un disque d'au moins 1 To | `sdb` (1 To) pour la chaîne via `~/.bitcoin → /data/bitcoin`, `sda` pour l'index Electrum | La VM a deux disques |
+| Unit bitcoind | `-daemon` + `Type=notify` | + `-startupnotify="systemd-notify --ready"` | Sinon le service reste bloqué en `activating` |
+| `bitcoin.conf` | — | + `rest=1` | Exigé par electrs |
+| Serveur Electrum | Fulcrum | electrs 0.12.0 | Index Fulcrum ~213 Go, plus grand que le disque rapide (197 Go) |
+| SSL | natif dans Fulcrum (`ssl = 0.0.0.0:50002`) | nginx `stream` sur 50002 → electrs 50001 | electrs n'a pas de TLS intégré |
+| Bannière | fichier `/data/fulcrum/banner.txt`, variables remplacées | option `server_banner`, versions écrites en dur | Fonctionnement d'electrs |
 
-## Résultats (1er octobre 2026, 14 h 55)
-
-La synchronisation complète de testnet4 a pris environ 1 h, de 13 h 53 à 14 h 54.
-
-### Nœud bitcoind
-
-```bash
-bitcoin-cli getblockchaininfo
-```
-
-| Champ | Valeur |
-|---|---|
-| `chain` | `testnet4` |
-| `blocks` / `headers` | 154 678 / 154 678 |
-| `verificationprogress` | 1 |
-| `initialblockdownload` | `false` |
-| `size_on_disk` | 13,6 Go |
+## État final (26 octobre 2026)
 
 | Vérification | Résultat |
 |---|---|
-| `systemctl is-system-running` | `running` |
-| `systemctl is-active bitcoind fulcrum tor@default` | `active` × 3 |
-| `bitcoin-cli getconnectioncount` | 10 |
-| `getnetworkinfo` : ipv4 / ipv6 / onion joignables | true / true / true, via `127.0.0.1:9050` |
-| Adresse onion | `fjiuq56iftp7rp7yappabiavcsmuux5kpv4uh3glbyug5kqgri5v56qd.onion:48333` |
-| `bitcoin-cli getindexinfo` | `txindex` synchronisé, `best_block_height` 154 678 |
-| Espace disque | `~/.bitcoin` 15 Go, `~/fulcrum_db` 3,2 Go, 169 Go libres sur 197 Go |
+| `bitcoin-cli getblockchaininfo` | `chain: main`, `blocks` = `headers` = 973 166, `verificationprogress: 1`, `initialblockdownload: false` |
+| `bitcoin-cli getindexinfo` | `txindex` synchronisé |
+| Services | `bitcoind`, `electrs`, `nginx`, `tor@default` actifs et activés au boot ; `fulcrum` désactivé |
+| Ports publics | 22 (SSH), 8332 (RPC), 28332-28334 (ZMQ), 50002 (SSL Electrum) |
+| Ports locaux | 8333 (P2P), 50001 (electrs), 9050/9051 (Tor) |
+| `sda` (197 Go) | 66 Go utilisés : index electrs 58 Go, système, restes testnet4 3,1 Go |
+| `sdb` (984 Go) | 926 Go utilisés : blocs 827 Go, `txindex` 71 Go, `chainstate` 14 Go, restes testnet4 15 Go |
 
-### Masse monétaire (`gettxoutsetinfo`)
-
-```bash
-bitcoin-cli gettxoutsetinfo
-```
-
-```json
-{
-  "height": 154678,
-  "bestblock": "00000000cf1dd01843ad5ee8c9f4e069f9def1053f926696cabcf4811e54693c",
-  "txouts": 14259154,
-  "transactions": 9372658,
-  "disk_size": 1059792578,
-  "total_amount": 7733449.94974240
-}
-```
-
-Vérification : testnet4 n'a pas encore atteint le premier halving (bloc 210 000), donc chaque bloc a créé 50 tBTC. Le maximum théorique vaut 154 678 × 50 = 7 733 900 tBTC. Le set UTXO en contient 7 733 449,95. Les 450,05 tBTC d'écart ne sont pas dans le set UTXO : ce sont des sorties prouvablement non dépensables (`OP_RETURN`) et des récompenses que les mineurs n'ont pas réclamées en entier. Le calcul a pris 13 s.
-
-### Serveur Fulcrum
-
-Log de fin de synchronisation :
-
-```
-<Controller> Block height 154678, up-to-date
-Starting listener service for SslSrv 0.0.0.0:50002 ...
-Service started, listening for connections on 0.0.0.0:50002
-```
-
-Test depuis une machine externe (mon Mac), avec le protocole Electrum en JSON-RPC sur SSL :
-
-```bash
-( printf '%s\n' \
-  '{"jsonrpc":"2.0","id":0,"method":"server.version","params":["test","1.4"]}' \
-  '{"jsonrpc":"2.0","id":1,"method":"server.banner","params":[]}' \
-  '{"jsonrpc":"2.0","id":2,"method":"blockchain.headers.subscribe","params":[]}'; sleep 3 ) \
-| openssl s_client -quiet -no_ign_eof -connect vps-2aa1bf77.vps.ovh.net:50002
-```
-
-| Requête | Réponse |
-|---|---|
-| Handshake TLS | TLSv1.3, certificat auto-signé `O=Internet Widgits Pty Ltd` |
-| `server.version` | `["Fulcrum 2.1.2", "1.4"]` |
-| `blockchain.headers.subscribe` | `height: 154678`, identique à bitcoind |
-| `server.banner` | la bannière du TD, avec les variables remplacées (voir ci-dessous) |
-
-```text
-    ____      __
-   / __/_  __/ /___________  ______ ___
-  / /_/ / / / / ___/ ___/ / / / __ `__ \
- / __/ /_/ / / /__/ /  / /_/ / / / / / /
-/_/  \__,_/_/\___/_/   \__,_/_/ /_/ /_/
-
-server version: 2.1.2
-bitcoind version: 0.31.1
-```
-
-### Connexion d'un wallet
-
-- **Electrum** : lancer `electrum --testnet4`, puis Tools → Network → Server, `vps-2aa1bf77.vps.ovh.net:50002`, SSL.
-- **Sparrow** (en testnet4) : Preferences → Server → Private Electrum, hôte `vps-2aa1bf77.vps.ovh.net`, port 50002, SSL activé.
-
-Le certificat étant auto-signé, il faut l'accepter à la première connexion.
+Les restes testnet4 (`/data/bitcoin/testnet4`, `~/fulcrum_db_testnet4`) peuvent être supprimés pour récupérer 18 Go. `sdb` est plein à 95 % : la chaîne grossit d'environ 0,3 Go par jour, ce qui laisse quelques mois de marge.
 
 ## Commandes utiles
 
 ```bash
-bitcoin-cli getblockchaininfo   # état de la synchronisation
-bitcoin-cli getconnectioncount  # nombre de pairs
-bitcoin-cli getnetworkinfo      # réseaux joignables, adresse onion
-bitcoin-cli gettxoutsetinfo     # total des pièces en circulation
-journalctl -fu fulcrum.service  # progression de Fulcrum
+bitcoin-cli getblockchaininfo                      # état de la synchronisation
+bitcoin-cli getconnectioncount                     # nombre de pairs
+bitcoin-cli getnetworkinfo                         # réseaux joignables, adresse onion
+bitcoin-cli -rpcclienttimeout=0 gettxoutsetinfo    # masse monétaire (plusieurs minutes)
+journalctl -fu electrs                             # progression d'electrs
+iostat -dx sda sdb 10 2                            # latence et occupation des disques
+lsblk                                              # tous les disques, montés ou non (≠ df)
 ```
